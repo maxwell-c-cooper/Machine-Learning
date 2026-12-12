@@ -1,0 +1,338 @@
+---
+title: "Predicting Student Graduation vs. Dropout"
+output:
+  word_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+# 1. Goal
+
+Find the model that most accurately predicts whether a student will **graduate** or **drop out**. We fit six models, tune their hyperparameters with repeated cross-validation, compare them, and evaluate the best one on a held-out test set.
+
+Models compared: elastic-net logistic regression, decision tree, random forest, XGBoost, support vector machine (RBF), and k-nearest neighbors.
+
+# 2. Packages
+
+```{r packages}
+# Run once if needed:
+# install.packages(c("tidyverse", "tidymodels", "janitor", "glmnet", "rpart",
+#                    "rpart.plot", "ranger", "xgboost", "kernlab", "kknn"))
+
+library(tidyverse)
+library(tidymodels)
+library(janitor)
+
+tidymodels_prefer()
+set.seed(123)
+
+# Check that every engine package the models need is installed
+needed <- c("glmnet", "rpart", "ranger", "xgboost", "kernlab", "kknn")
+missing_pkgs <- needed[!needed %in% rownames(installed.packages())]
+if (length(missing_pkgs) > 0) {
+  stop("Please install these packages first: ",
+       paste(missing_pkgs, collapse = ", "))
+}
+```
+
+# 3. Load and clean the data
+
+The file is semicolon-delimited. Update `data_path` if the file is saved elsewhere (it should be in the same folder as this .Rmd, or use a full path).
+
+```{r load-data}
+data_path <- "data 2.csv"
+
+raw <- read_delim(data_path, delim = ";", show_col_types = FALSE) |>
+  clean_names()
+
+glimpse(raw)
+```
+
+The original target has three levels (Dropout / Enrolled / Graduate). For graduate-vs-dropout prediction, students still **Enrolled** have no final outcome, so they are removed.
+
+```{r target}
+df <- raw |>
+  filter(target %in% c("Dropout", "Graduate")) |>
+  mutate(target = factor(target, levels = c("Dropout", "Graduate")))
+  # First level ("Dropout") is treated as the "event" in the metrics
+
+table(df$target)
+round(prop.table(table(df$target)), 3)
+```
+
+Several columns are numeric *codes* for categories (course, marital status, parents' occupations, etc.), so they are converted to factors.
+
+```{r factors}
+code_cols <- c("marital_status", "application_mode", "course",
+               "daytime_evening_attendance", "previous_qualification",
+               "nacionality", "mother_s_qualification", "father_s_qualification",
+               "mother_s_occupation", "father_s_occupation")
+code_cols <- intersect(code_cols, names(df))
+
+df <- df |> mutate(across(all_of(code_cols), as.factor))
+
+# Missing values check (empty result = none)
+colSums(is.na(df))[colSums(is.na(df)) > 0]
+```
+
+# 4. Train / test split and cross-validation folds
+
+```{r split}
+split <- initial_split(df, prop = 0.80, strata = target)
+train <- training(split)
+test  <- testing(split)
+
+# 10-fold CV repeated twice, stratified on the outcome
+folds <- vfold_cv(train, v = 10, repeats = 2, strata = target)
+
+dim(train); dim(test)
+```
+
+# 5. Preprocessing recipes
+
+```{r recipes}
+# For distance/linear models: dummy-encode + normalize
+rec_norm <- recipe(target ~ ., data = train) |>
+  step_novel(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.02) |>  # pool rare levels
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+# For tree-based models (scaling unnecessary, dummies needed for xgboost)
+rec_tree <- recipe(target ~ ., data = train) |>
+  step_novel(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.02) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+```
+
+# 6. Model specifications
+
+Every `tune()` is a hyperparameter that cross-validation will optimize.
+
+```{r specs}
+log_spec <- logistic_reg(penalty = tune(), mixture = tune()) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+tree_spec <- decision_tree(cost_complexity = tune(),
+                           tree_depth      = tune(),
+                           min_n           = tune()) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+
+rf_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+xgb_spec <- boost_tree(trees = tune(), tree_depth = tune(),
+                       learn_rate = tune(), min_n = tune(),
+                       loss_reduction = tune(), sample_size = tune()) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+svm_spec <- svm_rbf(cost = tune(), rbf_sigma = tune()) |>
+  set_engine("kernlab") |>
+  set_mode("classification")
+
+knn_spec <- nearest_neighbor(neighbors = tune(), weight_func = tune()) |>
+  set_engine("kknn") |>
+  set_mode("classification")
+```
+
+# 7. Workflow set
+
+```{r workflow-set}
+wf_set <- bind_rows(
+  workflow_set(list(norm = rec_norm),
+               list(logistic = log_spec, svm = svm_spec, knn = knn_spec),
+               cross = TRUE),
+  workflow_set(list(tree = rec_tree),
+               list(dtree = tree_spec, rf = rf_spec, xgb = xgb_spec),
+               cross = TRUE)
+)
+
+# Random forest's mtry range depends on the number of predictors
+n_pred <- ncol(prep(rec_tree) |> bake(new_data = NULL)) - 1
+rf_params <- extract_parameter_set_dials(rf_spec) |>
+  update(mtry = mtry(c(5, min(40, n_pred))))
+
+wf_set <- wf_set |>
+  option_add(param_info = rf_params, id = "tree_rf")
+
+wf_set
+```
+
+# 8. Hyperparameter tuning with cross-validation
+
+This is the slow step. `cache = TRUE` means that once it has finished, knitting again will reuse the results unless the code above changes. Raise `grid` (e.g., to 20) for a more thorough search once everything runs.
+
+```{r tuning, cache=TRUE}
+metrics_set_cls <- metric_set(accuracy, roc_auc, f_meas, sens, spec, kap)
+
+ctrl <- control_grid(save_pred = TRUE, save_workflow = TRUE)
+
+tuned <- wf_set |>
+  workflow_map(
+    "tune_grid",
+    resamples = folds,
+    grid      = 10,
+    metrics   = metrics_set_cls,
+    control   = ctrl,
+    seed      = 123,
+    verbose   = TRUE
+  )
+```
+
+# 9. Compare models (cross-validation results)
+
+Best configuration of each model, ranked by cross-validated accuracy.
+
+```{r compare}
+ranking <- rank_results(tuned, rank_metric = "accuracy", select_best = TRUE)
+
+comparison <- ranking |>
+  select(wflow_id, .metric, mean, std_err) |>
+  pivot_wider(names_from = .metric, values_from = c(mean, std_err)) |>
+  arrange(desc(mean_accuracy))
+
+knitr::kable(comparison, digits = 3)
+```
+
+```{r compare-plot}
+autoplot(tuned, rank_metric = "accuracy", metric = c("accuracy", "roc_auc"),
+         select_best = TRUE) +
+  geom_text(aes(y = mean - 0.03, label = wflow_id), angle = 90, hjust = 1, size = 3) +
+  theme_minimal() +
+  theme(legend.position = "none") +
+  labs(title = "Cross-validated performance by model (best config of each)")
+```
+
+## Best hyperparameters for each model
+
+```{r best-params}
+for (id in tuned$wflow_id) {
+  cat("\n====", id, "====\n")
+  print(select_best(extract_workflow_set_result(tuned, id), metric = "accuracy"))
+}
+```
+
+# 10. Final model on the held-out test set
+
+```{r final-fit}
+best_id <- comparison$wflow_id[1]
+cat("Best model by CV accuracy:", best_id, "\n")
+
+best_params <- extract_workflow_set_result(tuned, best_id) |>
+  select_best(metric = "accuracy")
+
+final_fit <- tuned |>
+  extract_workflow(best_id) |>
+  finalize_workflow(best_params) |>
+  last_fit(split, metrics = metrics_set_cls)
+
+collect_metrics(final_fit)
+```
+
+## Confusion matrix
+
+```{r confusion}
+test_preds <- collect_predictions(final_fit)
+
+conf_mat(test_preds, truth = target, estimate = .pred_class)
+
+autoplot(conf_mat(test_preds, truth = target, estimate = .pred_class),
+         type = "heatmap")
+```
+
+## ROC curve
+
+```{r roc}
+roc_curve(test_preds, truth = target, .pred_Dropout) |>
+  autoplot() +
+  labs(title = paste("ROC curve on test set -", best_id))
+```
+
+# 11. All models on the test set (side by side)
+
+```{r test-all}
+test_results <- map_dfr(tuned$wflow_id, function(id) {
+  best <- extract_workflow_set_result(tuned, id) |> select_best(metric = "accuracy")
+  fit  <- tuned |> extract_workflow(id) |> finalize_workflow(best) |>
+    last_fit(split, metrics = metrics_set_cls)
+  collect_metrics(fit) |> mutate(model = id)
+}) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  arrange(desc(accuracy))
+
+knitr::kable(test_results, digits = 3)
+```
+
+# 12. Which variables matter most?
+
+Importance is pulled directly from the fitted model (no extra package required). SVM and kNN have no built-in importance measure.
+
+```{r importance}
+final_wf_fit <- extract_workflow(final_fit)
+
+get_importance <- function(wf_fit) {
+  parsnip_fit <- extract_fit_parsnip(wf_fit)
+  eng <- parsnip_fit$fit
+  cls <- class(eng)[1]
+
+  if (cls == "ranger") {
+    tibble(variable = names(eng$variable.importance),
+           importance = as.numeric(eng$variable.importance))
+  } else if (cls == "xgb.Booster") {
+    xgboost::xgb.importance(model = eng) |>
+      as_tibble() |>
+      transmute(variable = Feature, importance = Gain)
+  } else if (cls == "rpart") {
+    tibble(variable = names(eng$variable.importance),
+           importance = as.numeric(eng$variable.importance))
+  } else if (cls %in% c("elnet", "lognet", "glmnet")) {
+    tidy(parsnip_fit) |>
+      filter(term != "(Intercept)") |>
+      transmute(variable = term, importance = abs(estimate))
+  } else {
+    NULL
+  }
+}
+
+imp <- get_importance(final_wf_fit)
+
+if (!is.null(imp)) {
+  imp |>
+    slice_max(importance, n = 20) |>
+    ggplot(aes(x = importance, y = reorder(variable, importance))) +
+    geom_col(fill = "steelblue") +
+    theme_minimal() +
+    labs(title = paste("Top 20 predictors -", best_id),
+         x = "Importance", y = NULL)
+} else {
+  message("Variable importance isn't built in for this model type (SVM / kNN).")
+}
+```
+
+# 13. Save results
+
+```{r save}
+write_csv(comparison,   "cv_model_comparison.csv")
+write_csv(test_results, "test_model_comparison.csv")
+saveRDS(final_wf_fit,   "best_model.rds")
+```
+
+# 14. Conclusion
+
+*After knitting, fill in your findings here:* which model had the highest cross-validated and test accuracy, how it compared to the simpler models, and which predictors mattered most.
+
